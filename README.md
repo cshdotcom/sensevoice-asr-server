@@ -306,6 +306,61 @@ AUTH_BEARER=sk-xxx python test_realtime_dialog.py 'ws://litellm:4000/v1/realtime
 `light` / `qwen/qwen4-35b-a3b` / `z-ai/glm-5.3-flash` 只回 `reasoning_content`，
 `content` 是 `None`，接在语音链路上就是「转写出来了但没回答」。
 
+## 协议一致性：对得上 OpenAI Realtime 的哪一档
+
+结论：**是 OpenAI Realtime 协议的子集实现**，官方 SDK 常用的那套握手/回合/事件名都对齐，
+但不等同官方全部能力（没有 function calling、没有官方模型名、ASR 是自建 SenseVoice）。
+
+客户端能发（已实现）：
+
+```text
+session.update                 turn_detection / modalities / instructions / model
+input_audio_buffer.append      base64 PCM16 16k 单声道
+input_audio_buffer.commit      手动断句 → committed + 回答
+input_audio_buffer.clear       → cleared
+conversation.item.create       input_text 作为上下文
+conversation.item.truncate     → truncated（只回执，不真截断音频）
+conversation.item.delete       → deleted（只回执）
+response.create                手动开答（turn_detection=null 时唯一入口）
+response.cancel                取消在跑回合 → response.done status=cancelled
+```
+
+服务端会发：
+
+```text
+session.created / session.updated
+input_audio_buffer.speech_started / speech_stopped / committed / cleared
+conversation.item.input_audio_transcription.delta / .completed
+conversation.item.created
+response.created → output_item.added → content_part.added
+  → audio_transcript.delta / text.delta（同一份文本两个事件名）→ audio.delta*
+  → audio.done → audio_transcript.done → content_part.done → output_item.done
+  → response.done（status: completed / cancelled / failed）
+error
+```
+
+对得上官方的部分：事件名与字段（`response.done.response.output[0].content[0].transcript`）、
+`turn_detection=null` 即手动模式、`response.cancel` 收尾语义、每个 added 都有对应 done。
+
+明确不同（用之前要知道）：
+
+| 项 | 我们 | 官方 |
+|---|---|---|
+| 模型名 | `realtime-asr`（自定义） | `gpt-4o-realtime-preview` 等 |
+| 语音识别 | 自建 sherpa-onnx streaming zipformer（`mode: transcribe`） | Whisper / gpt-4o-transcribe |
+| 回答模型 | 任意 LiteLLM 模型（`llm_model`） | 固定 realtime 模型 |
+| 输出音频 | PCM16 24k base64 | PCM16 24k / g711 等，`output_audio_format` 可选 |
+| 输入音频 | 只认 PCM16 16k | PCM16 / g711 / … |
+| 工具调用 | 不支持（`tools` 字段只回传，不执行） | function calling |
+| VAD | 端点检测 + 0.8s 静音防抖，参数只是回显 | 真 server_vad（阈值/前导静音生效） |
+
+自测（4 条断言：会话字段、回合事件顺序、手动模式、取消）：
+
+```bash
+BRIDGE_API_KEY=xxx python test_realtime_spec.py ws://127.0.0.1:8801/v1/realtime /st/all.wav
+AUTH_BEARER=sk-xxx python test_realtime_spec.py 'ws://litellm:4000/v1/realtime?model=realtime-asr' /st/all.wav
+```
+
 ## 支持格式：wav / mp3 / flac / ogg / m4a / aac / webm / opus / amr
 
 手机端录音多是 **m4a(H.264/AAC) 或 webm(Opus)**，而 `libsndfile` 只认前四种。

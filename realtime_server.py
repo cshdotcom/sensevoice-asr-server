@@ -432,7 +432,7 @@ def _scrub_time(text, asked):
 
 
 # ---------------------------------------------------------------- 回答回合
-async def _audio_sender(ws, rid, item_id, task_q):
+async def _audio_sender(ws, rid, item_id, task_q, state=None):
     """按顺序消费合成任务，边合成边推音频（合成与 LLM 出字并行）
 
     为什么不「await 合成完再继续收字」：TTS 每句要 2–3 秒，串行会把整个回合
@@ -443,6 +443,8 @@ async def _audio_sender(ws, rid, item_id, task_q):
     while True:
         task = await task_q.get()
         if task is None:
+            break
+        if state is not None and state.get("cancel"):
             break
         t0 = time.time()
         try:
@@ -458,6 +460,8 @@ async def _audio_sender(ws, rid, item_id, task_q):
         _stats["tts_ms"].append(int((time.time() - t0) * 1000))
         _stats["tts_bytes"] += len(pcm)
         total += len(pcm)
+        if state is not None and state.get("cancel"):
+            break
         step = OUT_SR * 2 // 10        # 100ms 一块
         for i in range(0, len(pcm), step):
             await ws.send_json({
@@ -481,15 +485,33 @@ def last_user_text(history):
 async def _respond(ws, state, trigger="auto"):
     """一个完整回答回合：LLM 流式出字 → 逐句 TTS（并行合成/保序发送）→ response.done"""
     history = state["history"]
-    if not any(m["role"] == "user" for m in history):
-        return
     rid = "resp_%d" % int(time.time() * 1000)
     item_id = "msg_%d" % int(time.time() * 1000)
+    if not any(m["role"] == "user" for m in history):
+        # 官方语义：response.create 之后客户端一定等到一个 response.done，
+        # 没输入也不能让它干等，直接 failed 收尾。
+        await ws.send_json({
+            "type": "response.created",
+            "response": {"id": rid, "object": "realtime.response", "status": "in_progress", "output": []},
+        })
+        await ws.send_json({
+            "type": "response.done",
+            "response": {
+                "id": rid, "object": "realtime.response", "status": "failed",
+                "status_details": {"type": "error", "error": {"message": "没有可回答的用户输入"}},
+                "output": [],
+            },
+        })
+        return
     want_audio = REPLY_AUDIO and state.get("modalities_audio", True)
 
     await ws.send_json({
         "type": "response.created",
-        "response": {"id": rid, "status": "in_progress", "output": []},
+        "response": {
+            "id": rid, "object": "realtime.response", "status": "in_progress", "output": [],
+            "modalities": ["text", "audio"] if want_audio else ["text"],
+            "voice": TTS_VOICE,
+        },
     })
     await ws.send_json({
         "type": "response.output_item.added",
@@ -503,7 +525,7 @@ async def _respond(ws, state, trigger="auto"):
         "item_id": item_id,
         "output_index": 0,
         "content_index": 0,
-        "part": {"type": "audio", "transcript": ""},
+        "part": {"type": "audio", "transcript": ""} if want_audio else {"type": "text", "text": ""},
     })
 
     loop = asyncio.get_running_loop()
@@ -511,7 +533,7 @@ async def _respond(ws, state, trigger="auto"):
     t_start = time.time()
 
     task_q = asyncio.Queue()
-    sender = asyncio.create_task(_audio_sender(ws, rid, item_id, task_q)) if want_audio else None
+    sender = asyncio.create_task(_audio_sender(ws, rid, item_id, task_q, state)) if want_audio else None
 
     text = ""
     first_txt = None
@@ -541,7 +563,7 @@ async def _respond(ws, state, trigger="auto"):
         """成句发送：先清洗编造的时间，再同时发 audio_transcript/text 两个事件 + 排 TTS"""
         nonlocal text, first_txt, truncated
         chunk = (chunk or "").strip()
-        if not chunk:
+        if not chunk or state.get("cancel"):
             return
         if first_txt is None:
             first_txt = int((time.time() - t_start) * 1000)
@@ -611,7 +633,8 @@ async def _respond(ws, state, trigger="auto"):
             continue
 
     # 所有模型都没答上来 → 用兜底话术，保证客户端一定听到回应
-    if not text.strip():
+    # 但被 response.cancel 取消时不要再补话，直接按 cancelled 收尾
+    if not text.strip() and not state.get("cancel"):
         used_model = "fallback_text"
         text = FALLBACK_TEXT
         first_txt = first_txt or int((time.time() - t_start) * 1000)
@@ -649,13 +672,33 @@ async def _respond(ws, state, trigger="auto"):
         _stats["reply_chars"] += len(text)
     _stats["llm_ms"].append(int((time.time() - t_start) * 1000))
 
-    if want_audio:
+    cancelled = bool(state.get("cancel"))
+    print(f"[reply] 收尾 cancelled={cancelled} chars={len(text)} audio={audio_bytes}", flush=True)
+    if want_audio and not cancelled:
         await ws.send_json({"type": "response.audio.done", "response_id": rid, "item_id": item_id})
+    # 官方协议里每个 added 都对应一个 done，客户端（尤其是官方 SDK）会等这几个
+    await ws.send_json({
+        "type": "response.audio_transcript.done",
+        "response_id": rid, "item_id": item_id,
+        "output_index": 0, "content_index": 0, "transcript": text,
+    })
+    await ws.send_json({
+        "type": "response.content_part.done",
+        "response_id": rid, "item_id": item_id, "output_index": 0, "content_index": 0,
+        "part": {"type": "audio", "transcript": text},
+    })
+    await ws.send_json({
+        "type": "response.output_item.done",
+        "response_id": rid, "output_index": 0,
+        "item": {"id": item_id, "type": "message", "role": "assistant", "status": "completed",
+                 "content": [{"type": "audio", "transcript": text}]},
+    })
     await ws.send_json({
         "type": "response.done",
         "response": {
             "id": rid,
-            "status": "completed" if text else "failed",
+            "object": "realtime.response",
+            "status": "cancelled" if cancelled else ("completed" if text else "failed"),
             "status_details": None if text else {"type": "error", "error": {"message": "没有生成任何文本"}},
             "output": [{
                 "id": item_id, "type": "message", "role": "assistant", "status": "completed",
@@ -687,6 +730,7 @@ async def _run_reply(ws, state, trigger):
             pass
     finally:
         state["running"] = False
+        state["cancel"] = False
         pend = state.get("pending")
         state["pending"] = None
         if pend:
@@ -702,6 +746,8 @@ def _schedule_reply(ws, state, trigger):
     """
     if not AUTO_REPLY and trigger in ("auto", "endpoint", "commit"):
         return
+    if trigger in ("auto", "endpoint", "commit") and state.get("turn_detection") is None:
+        return                      # 手动模式：只认 response.create
     if state.get("running"):
         state["pending"] = trigger
         return
@@ -784,6 +830,15 @@ async def realtime(
         "reply_task": None,
         "running": False,      # 是否有一个回答回合正在跑
         "pending": None,       # 回合期间攒下的触发，本轮结束后补答
+        "cancel": False,       # 收到 response.cancel：当前回合立刻收尾
+        "speaking": False,     # 供 server_vad 事件用：现在是不是在说话
+        # 默认 server_vad：静音 AUTO_REPLY_DELAY 秒就认为这一轮说完。客户端传 null = 手动模式
+        "turn_detection": {
+            "type": "server_vad",
+            "silence_duration_ms": int(AUTO_REPLY_DELAY * 1000),
+            "threshold": 0.5,
+            "prefix_padding_ms": 300,
+        },
     }
 
     await ws.send_json({
@@ -798,6 +853,13 @@ async def realtime(
             "voice": TTS_VOICE,
             "instructions": LLM_SYSTEM,
             "modalities": ["text", "audio"] if REPLY_AUDIO else ["text"],
+            "object": "realtime.session",
+            "turn_detection": state["turn_detection"],
+            "input_audio_transcription": {"model": "sensevoice-asr", "language": "zh"},
+            "temperature": 0.8,
+            "max_response_output_tokens": MAX_REPLY_CHARS,
+            "tools": [],
+            "tool_choice": "auto",
         },
     })
 
@@ -824,6 +886,13 @@ async def realtime(
                 samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
                 if samples.size == 0:
                     continue
+                if state["turn_detection"] and not state["speaking"]:
+                    state["speaking"] = True
+                    await ws.send_json({
+                        "type": "input_audio_buffer.speech_started",
+                        "item_id": item_id,
+                        "audio_start_ms": int(_stats["audio_sec"] * 1000),
+                    })
                 chunk_sec = samples.size / SR
                 t0 = time.time()
                 text = await asyncio.to_thread(_decode_n, stream, samples)
@@ -855,6 +924,14 @@ async def realtime(
                             "transcript": last_text,
                         })
                         state["history"].append({"role": "user", "content": last_text})
+                        if state["turn_detection"] and state["speaking"]:
+                            state["speaking"] = False
+                            await ws.send_json({
+                                "type": "input_audio_buffer.speech_stopped",
+                                "item_id": item_id,
+                                "audio_end_ms": int(_stats["audio_sec"] * 1000),
+                            })
+                        await ws.send_json({"type": "input_audio_buffer.committed", "item_id": item_id})
                         _schedule_reply(ws, state, "endpoint")
                     _recognizer.reset(stream)
                     last_text = ""
@@ -891,7 +968,12 @@ async def realtime(
                 mods = sess.get("modalities") or sess.get("output_modalities") or []
                 if mods:
                     state["modalities_audio"] = "audio" in mods
+                if "turn_detection" in sess:
+                    # null 就是手动模式（客户端自己发 response.create），官方就是这么定义的
+                    td = sess.get("turn_detection")
+                    state["turn_detection"] = td if isinstance(td, dict) else None
                 sess["llm_model"] = state["llm_model"]
+                sess.setdefault("turn_detection", state["turn_detection"])
                 await ws.send_json({"type": "session.updated", "session": sess})
 
             elif typ == "conversation.item.create":
@@ -906,8 +988,24 @@ async def realtime(
                     )
                 await ws.send_json({"type": "conversation.item.created", "item": item})
 
+            elif typ == "response.cancel":
+                if state.get("running"):
+                    state["cancel"] = True       # 当前回合在下一个分片处收尾，发 status=cancelled
+                    print("[cancel] 收到 response.cancel，标记取消", flush=True)
+                else:
+                    await ws.send_json({"type": "error", "error": {
+                        "type": "invalid_request_error",
+                        "message": "当前没有正在进行的回答，无法取消", "param": "response.cancel"}})
+
             elif typ == "response.create":
                 _schedule_reply(ws, state, "response.create")
+
+            elif typ == "conversation.item.truncate":
+                await ws.send_json({"type": "conversation.item.truncated",
+                                    "item_id": (ev.get("item_id") or "")})
+            elif typ == "conversation.item.delete":
+                await ws.send_json({"type": "conversation.item.deleted",
+                                    "item_id": (ev.get("item_id") or "")})
 
             else:
                 await ws.send_json({"type": "error", "error": {"message": f"未支持的事件 {typ}"}})
