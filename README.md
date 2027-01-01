@@ -142,13 +142,22 @@ OpenAI Realtime 协议的实时服务。所以本仓库提供一个讲该协议�
     mode: realtime
 ```
 
+链路上两段都在实测范围内：客户端 →（WS）→ LiteLLM `/v1/realtime` →（WS）→ 本服务。
+网关转发实测：20.28s 音频按实时节奏推完，收到 `session.created` / 46 条 `delta` /
+5 条 `completed`，首字 725ms，文本完整。验证脚本 `test_litellm_realtime.py`：
+
+```bash
+# 在能访问 litellm-net 的容器里跑（镜像自带 websockets）
+KEY=sk-xxxx python test_litellm_realtime.py ws://litellm:4000/v1/realtime /st/all.wav
+```
+
 默认模型：**sherpa-onnx streaming zipformer 中文 14M（int8，25MB）**。实测（单线程）：
 
 | 指标 | 实测值 | 说明 |
 |---|---|---|
 | 模型体积 | **25 MB** | encoder 21.6MB + decoder 1.9MB + joiner 1.8MB |
 | RTF | **0.20** | 5 倍实时，1 线程就够 |
-| 首字延迟 | **0.96 s** | 从推流到第一个 delta |
+| 首字延迟 | **0.73 s** | 从推流到第一个 delta（按实时节奏推流实测；重测 0.96s 量级） |
 | 内存峰值 | **105 MB** | 对比 SenseVoice offline 的 768MB 限额 |
 | 模型加载 | 3.5 s | 启动即预热，首个连接不用等 |
 
