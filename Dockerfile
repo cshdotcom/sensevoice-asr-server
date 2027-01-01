@@ -26,16 +26,23 @@ RUN pip install --no-cache-dir \
 
 WORKDIR /app
 COPY server.py /app/server.py
+# 流式入口同一个镜像带两套：离线跑 /app/server.py，流式跑 /srv/realtime_server.py
+COPY realtime_server.py /srv/realtime_server.py
 
 # 模型不打进镜像：挂载卷，换模型不用重建镜像
 ENV SENSEVOICE_MODEL_DIR=/models \
     SENSEVOICE_THREADS=2 \
     SENSEVOICE_LANGUAGE=auto \
+    STREAM_MODEL_DIR=/models/stream \
+    STREAM_MODEL_TYPE=zipformer \
+    STREAM_THREADS=1 \
     PORT=8000
 
-EXPOSE 8000
+EXPOSE 8000 8801
 
+# 两个入口端口不同（离线 PORT=8000 / 流式 PORT=8801），所以探活必须用 $PORT，
+# 写死 8000 会让流式容器永远 unhealthy（实测 74 次 connect refused 假警报）。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8000/healthz || exit 1
+  CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
 
 CMD ["python", "/app/server.py"]

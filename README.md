@@ -15,10 +15,14 @@
 /mnt/4sd/sensevoice
 ├── Dockerfile               # python:3.11-slim + sherpa-onnx + PyAV（无 torch）
 ├── docker-compose.yml       # 挂 litellm-net，只绑 127.0.0.1:8301 回环，带 CPU/内存闸门
-├── server.py                # FastAPI + sherpa-onnx，OpenAI 兼容层
+├── server.py                # 离线入口：FastAPI + sherpa-onnx，OpenAI 兼容层
+├── realtime_server.py       # 流式入口：WebSocket /v1/realtime（OpenAI Realtime 子集）
 ├── download_model.sh        # 从 hf-mirror 只下 int8 + tokens（约 240MB）
+├── download_stream_model.sh # 下流式模型（zh-14M 25MB / bilingual）
 ├── patch_litellm_model.py   # 把 sensevoice-asr 写进 LiteLLM config
 ├── test_gateway.py          # 在 litellm 容器里跑的端到端验证脚本
+├── test_realtime_ws.py      # 流式 WS 客户端实测（首字延迟 / 跟不跟得上 / 增量出字）
+├── .github/workflows/docker.yml  # CI：py_compile 门禁 + 构建推送 GHCR
 ├── bench_cpu.py             # 整机抗压测试：并发转写时探面板/网关延迟与 load
 ├── models/
 │   ├── model.int8.onnx      239,233,841 字节（实测核对过）
@@ -95,29 +99,24 @@ journalctl -u bench --no-pager -o cat | tail -30
 > 注意：宝塔面板根路径本身返回 404，`bench_cpu.py` 特意把 404 也算「面板活着」，
 > 只记延迟，否则会误判成「面板挂了」。
 
-## 能不能做实时转写（实测，两档位对比）
+## 能不能做实时转写（实测：伪实时 vs 真流式）
 
-先说结论：**当前这套不支持真流式**。SenseVoice-Small 是非流式（offline）模型，一次吃整段音频、
-出整段文本，接口只有 `POST /v1/audio/transcriptions`，没有 WebSocket / 增量分块。
-能做的只有两种：**伪实时**（客户端每 1–2s 切一块推上来）和**说完再出**。
+同一台 4 核 Celeron N3450、3.4GB 内存的机器上，两条路都跑过并留存了实测数据。
 
-实测样本：20.28s 中文语音，切成 11 个 2s 块串行推送（内容和 RTF 都是真跑出来的）：
+### 一、用 SenseVoice 硬凑「伪实时」（已不推荐）
+
+SenseVoice-Small 是非流式（offline）模型，一次吃整段音频、出整段文本，接口只有
+`POST /v1/audio/transcriptions`，没有 WebSocket / 增量分块。能做的只有**伪实时**
+（客户端每 1–2s 切一块推上来）和**说完再出**。
+
+实测样本：20.28s 中文语音，切成 11 个 2s 块串行推送：
 
 | 档位 | 整段 20s | 单个 2s 块 | 能否跟上说话速度 |
 |---|---|---|---|
 | eco（0.8 核 / 1 线程） | 25.47s，RTF **1.26** | 2.47–2.57s | **✗ 跟不上**，延迟会越积越多 |
 | realtime（1.5 核 / 2 线程） | 14.54s，RTF **0.72** | 1.46–1.64s | **✓ 能跟上**，端到端延迟 ≈ 1.5s |
 
-判定标准很硬：**块处理耗时必须小于块时长**，否则队列只会越拖越长。2s 块 + 1.5s 处理
-= 每秒能处理 1.3s 音频，追得上是靠这点余量。
-
-realtime 档的副作用也实测过（这才是敢开它的依据）：5 路并发转写时
-`load average` 只到 **3.03**（4 核机器），宝塔面板 8888 延迟仍是 **8–35ms**，
-可用内存 800MB+，容器 370MiB/768MiB —— 整机不卡，可以当默认档用。
-
-真流式（200–500ms 级、真正边说边出字）要换模型：sherpa-onnx 的 streaming zipformer（中文）
-配 WebSocket 端点，代价是常驻多占 200–300MB 内存 + 1–1.5 核持续推理，
-这台 4 核 Celeron N3450 不建议——会把「保证网站不卡」这条直接破掉。
+判定标准很硬：**块处理耗时必须小于块时长**，否则队列只会越拖越长。
 
 ```bash
 cd /mnt/4sd/sensevoice
@@ -126,8 +125,99 @@ cd /mnt/4sd/sensevoice
 ```
 
 **分块的代价**：切块会跨断句，识别质量下降（实测 c1 把「转写能力」听成「解能力」，
-c3 把「能不能边说话边出文字」拆成两块丢了衔接）。所以实时字幕适合看大意，
-正式转写仍应整段上传。
+c3 把「能不能边说话边出文字」拆成两块丢了衔接）。所以伪实时只适合看大意。
+
+### 二、真流式：`realtime_server.py`（WebSocket，已在跑）
+
+LiteLLM 自己不做流式识别，它的 `/v1/realtime` 只是 **WebSocket 协议转发器**，上游必须是讲
+OpenAI Realtime 协议的实时服务。所以本仓库提供一个讲该协议子集的本地 WS 服务
+（`realtime_server.py`），再在 LiteLLM 里注册成 `mode: realtime` 的模型：
+
+```yaml
+- model_name: realtime-asr
+  litellm_params:
+    model: openai/realtime-asr
+    api_base: ws://realtime-asr:8801/v1/realtime
+  model_info:
+    mode: realtime
+```
+
+默认模型：**sherpa-onnx streaming zipformer 中文 14M（int8，25MB）**。实测（单线程）：
+
+| 指标 | 实测值 | 说明 |
+|---|---|---|
+| 模型体积 | **25 MB** | encoder 21.6MB + decoder 1.9MB + joiner 1.8MB |
+| RTF | **0.20** | 5 倍实时，1 线程就够 |
+| 首字延迟 | **0.96 s** | 从推流到第一个 delta |
+| 内存峰值 | **105 MB** | 对比 SenseVoice offline 的 768MB 限额 |
+| 模型加载 | 3.5 s | 启动即预热，首个连接不用等 |
+
+> ⚠️ 旧版本文档曾写「真流式要常驻 200–300MB + 1–1.5 核，这台机器不建议」——那是按大模型估的。
+> 实际 14M 版只占 25MB 模型、105MB 内存、单线程 RTF 0.20，**这台机器完全吃得下**，已作为常驻服务运行。
+
+### 三、两个容器为什么不合一个
+
+同一个镜像 `sensevoice-asr` 里有两个入口，跑成两个容器，因为两者**算法路线、协议、资源画像都不同**：
+
+| | `sensevoice`（离线） | `realtime-asr`（流式） |
+|---|---|---|
+| 启动命令 | `python /app/server.py` | `python /srv/realtime_server.py` |
+| 模型 | SenseVoice ONNX（约 239MB int8） | streaming zipformer（25MB int8） |
+| 工作方式 | 整段编码，出带标点整句 | 分块增量解码，边说边出字 |
+| 接口 | HTTP `POST /v1/audio/transcriptions` | WebSocket `/v1/realtime` |
+| LiteLLM 类型 | `audio_transcription` | `mode: realtime` |
+| 资源 | `--cpus 1.5 --memory 768m` | 单线程、无硬限额 |
+
+拆开的好处是**故障与内存隔离**：流式那路连接打满或模型占内存，离线转写照常可用；
+合并成一个进程会内存叠加、单点故障、升级互相牵制。
+
+### 四、流式模型怎么选
+
+| 选项 | 体积 | 适合 | 代价 |
+|---|---|---|---|
+| **streaming zipformer zh 14M int8**（默认） | 25 MB | 纯中文实时字幕、手机端、多路并发 | 中英混说会把英文按中文读；不带标点 |
+| streaming zipformer bilingual zh-en int8 | ~100 MB | 说话夹英文术语、人名、代码词 | 内存 +70MB 量级，建议 2 线程 |
+| streaming paraformer zh（FunASR） | ~230 MB | 中文准确率优先 | 4 核机器上会挤压面板/网关资源 |
+
+**不推荐**：streaming Whisper（CPU 上跑不动）；也不要拿 SenseVoice 做流式（见上文伪实时数据）。
+
+### 五、换流式模型：只改环境变量
+
+模型文件名各家不同，所以全部参数化（见 `realtime_server.py` 头部注释）：
+
+```bash
+STREAM_MODEL_DIR=/models/stream     # 模型目录
+STREAM_MODEL_TYPE=zipformer         # zipformer | paraformer
+STREAM_ENCODER=encoder-epoch-99-avg-1.int8.onnx
+STREAM_DECODER=decoder-epoch-99-avg-1.int8.onnx
+STREAM_JOINER=joiner-epoch-99-avg-1.int8.onnx   # paraformer 不需要
+STREAM_TOKENS=tokens.txt
+STREAM_MODEL_NAME="sherpa-onnx streaming zipformer zh 14M int8"  # /healthz 回显名
+STREAM_THREADS=1
+STREAM_MAX_CONN=3
+PORT=8801
+```
+
+换模型流程：
+
+```bash
+./download_stream_model.sh ./models/stream        # 默认下 zh-14M；传 bilingual 下中英混说版
+docker rm -f realtime-asr
+docker run -d --name realtime-asr --restart unless-stopped --network litellm-net \
+  -p 127.0.0.1:8801:8801 -v "$PWD/models/stream":/models/stream:ro \
+  -e PORT=8801 -e STREAM_THREADS=1 -e BRIDGE_API_KEY=<你的key> \
+  ghcr.io/cshdotcom/sensevoice-asr:<tag>
+```
+
+### 六、健康检查的坑（已修）
+
+镜像原先固定探 `http://127.0.0.1:8000/healthz`，但流式服务监听 `PORT=8801`，
+于是容器一直 `unhealthy`（实测连续 74 次 `curl: (7) Failed to connect ... port 8000`），
+服务其实是好的。现在健康检查写成 `${PORT}`，两个入口都能探对：
+
+```dockerfile
+HEALTHCHECK CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
+```
 
 ## 支持格式：wav / mp3 / flac / ogg / m4a / aac / webm / opus / amr
 
@@ -220,4 +310,31 @@ curl -X POST http://127.0.0.1:8901/v1/audio/transcriptions \
 
 ## 换模型
 
-把新模型的 `model.onnx`（或 int8）与 `tokens.txt` 放进 `models/`，重启容器即可，不用重建镜像。
+**离线（SenseVoice）**：把新模型的 `model.onnx`（或 int8）与 `tokens.txt` 放进 `models/`，
+重启容器即可，不用重建镜像。
+
+**流式（zipformer / paraformer）**：模型文件名各家不同，用环境变量指过去，不动代码：
+
+```bash
+STREAM_MODEL_TYPE=zipformer          # 或 paraformer
+STREAM_ENCODER=encoder-epoch-99-avg-1.int8.onnx
+STREAM_DECODER=decoder-epoch-99-avg-1.int8.onnx
+STREAM_JOINER=joiner-epoch-99-avg-1.int8.onnx   # paraformer 不需要
+STREAM_TOKENS=tokens.txt
+STREAM_MODEL_NAME="sherpa-onnx streaming zipformer zh 14M int8"
+```
+
+`./download_stream_model.sh ./models/stream [zh|bilingual]` 会把对应模型下好并逐个校验字节数。
+启动时会先检查必需文件是否存在，缺文件直接抛错（不会出现"起来了但每个请求都 500"）。
+
+## 镜像与 CI
+
+一次构建产出**一个镜像、两个入口**，用不同的 CMD/env 跑成两个容器：
+
+| 容器 | 命令 | 端口 | 模型 |
+|---|---|---|---|
+| `sensevoice` | `python /app/server.py` | 8000 | SenseVoice offline |
+| `realtime-asr` | `python /srv/realtime_server.py` | 8801 | streaming zipformer |
+
+推 `main` 或打 `v*` tag 触发 `.github/workflows/docker.yml`，先跑 `py_compile` 门禁，
+再构建并推送 `ghcr.io/cshdotcom/sensevoice-asr`（`latest` / tag / sha）。
