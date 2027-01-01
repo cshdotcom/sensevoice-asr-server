@@ -1,0 +1,12 @@
+# secrets
+.env
+*.log
+
+# model weights are downloaded, never committed
+models/
+*.onnx
+tokens.txt
+
+# local test assets
+*.mp3
+*.wav

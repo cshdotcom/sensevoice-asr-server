@@ -1,0 +1,38 @@
+# SenseVoice-Small as an OpenAI-compatible ASR service
+#
+# Security posture: no published port. This container only exists on a private
+# docker network and is reached by container name from LiteLLM. The single
+# loopback mapping below is for local curl debugging only.
+#
+#   docker network create litellm-net     # or reuse the one LiteLLM uses
+#   echo "SENSEVOICE_API_KEY=sk-change-me" > .env
+#   docker compose up -d --build
+services:
+  sensevoice:
+    build: .
+    image: sensevoice-asr:1.0.0
+    container_name: sensevoice
+    restart: unless-stopped
+    # Loopback only. Comment this block out entirely if you don't need host access.
+    ports:
+      - "127.0.0.1:8301:8000"
+    expose:
+      - "8000"
+    environment:
+      SENSEVOICE_MODEL_DIR: /models
+      SENSEVOICE_THREADS: "2"
+      SENSEVOICE_LANGUAGE: "auto"    # zh / en / ja / ko / yue / auto
+      SENSEVOICE_API_KEY: "${SENSEVOICE_API_KEY:?set SENSEVOICE_API_KEY in .env}"
+      # never set ALLOW_NO_AUTH=1 in production
+    volumes:
+      - ./models:/models:ro
+    networks:
+      - litellm-net
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+networks:
+  litellm-net:
+    external: true

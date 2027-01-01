@@ -1,0 +1,24 @@
+# LiteLLM gateway registration for this ASR service.
+# Merge into your existing config.yaml model_list.
+#
+# The container name `sensevoice` resolves only if both containers are on the
+# same docker network — that is why no port is published.
+model_list:
+- model_name: sensevoice-asr
+  litellm_params:
+    model: openai/whisper-1
+    api_base: http://sensevoice:8000/v1
+    api_key: <SENSEVOICE_API_KEY>
+    timeout: 120
+
+# Client usage — identical to OpenAI Whisper:
+#
+#   curl -X POST http://127.0.0.1:4000/v1/audio/transcriptions \
+#     -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+#     -F model=sensevoice-asr -F file=@sample.mp3
+#
+# Notes:
+#   - LiteLLM sends response_format=verbose_json by default; this server
+#     supports it explicitly.
+#   - LiteLLM sends model=whisper-1 in the multipart body; the server ignores
+#     it, the real model is the local SenseVoice.
