@@ -12,7 +12,7 @@
 services:
   sensevoice:
     build: .
-    image: sensevoice-asr:1.0.0
+    image: sensevoice-asr:1.2.0
     container_name: sensevoice
     restart: unless-stopped
     # 只绑宿主机回环，供本机 curl 调试；公网不可达。

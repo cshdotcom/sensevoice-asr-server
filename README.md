@@ -88,12 +88,46 @@ compose 里落地的是四道闸门：
 压测复现方式（服务端跑，不占终端）：
 
 ```bash
-systemd-run --unit=bench --setenv=PATH=/usr/local/bin:/usr/bin:/bin python3 -u ./bench_cpu.py
+systemd-run --unit=bench --setenv=PATH=/usr/local/bin:/usr/bin:/bin python3 -u /mnt/4sd/sensevoice/bench_cpu.py
 journalctl -u bench --no-pager -o cat | tail -30
 ```
 
 > 注意：宝塔面板根路径本身返回 404，`bench_cpu.py` 特意把 404 也算「面板活着」，
 > 只记延迟，否则会误判成「面板挂了」。
+
+## 能不能做实时转写（实测，两档位对比）
+
+先说结论：**当前这套不支持真流式**。SenseVoice-Small 是非流式（offline）模型，一次吃整段音频、
+出整段文本，接口只有 `POST /v1/audio/transcriptions`，没有 WebSocket / 增量分块。
+能做的只有两种：**伪实时**（客户端每 1–2s 切一块推上来）和**说完再出**。
+
+实测样本：20.28s 中文语音，切成 11 个 2s 块串行推送（内容和 RTF 都是真跑出来的）：
+
+| 档位 | 整段 20s | 单个 2s 块 | 能否跟上说话速度 |
+|---|---|---|---|
+| eco（0.8 核 / 1 线程） | 25.47s，RTF **1.26** | 2.47–2.57s | **✗ 跟不上**，延迟会越积越多 |
+| realtime（1.5 核 / 2 线程） | 14.54s，RTF **0.72** | 1.46–1.64s | **✓ 能跟上**，端到端延迟 ≈ 1.5s |
+
+判定标准很硬：**块处理耗时必须小于块时长**，否则队列只会越拖越长。2s 块 + 1.5s 处理
+= 每秒能处理 1.3s 音频，追得上是靠这点余量。
+
+realtime 档的副作用也实测过（这才是敢开它的依据）：5 路并发转写时
+`load average` 只到 **3.03**（4 核机器），宝塔面板 8888 延迟仍是 **8–35ms**，
+可用内存 800MB+，容器 370MiB/768MiB —— 整机不卡，可以当默认档用。
+
+真流式（200–500ms 级、真正边说边出字）要换模型：sherpa-onnx 的 streaming zipformer（中文）
+配 WebSocket 端点，代价是常驻多占 200–300MB 内存 + 1–1.5 核持续推理，
+这台 4 核 Celeron N3450 不建议——会把「保证网站不卡」这条直接破掉。
+
+```bash
+cd /mnt/4sd/sensevoice
+./switch_profile.sh realtime     # 要快：1.5 核 / 2 线程 / shares 512
+./switch_profile.sh eco          # 要稳：0.8 核 / 1 线程 / shares 64
+```
+
+**分块的代价**：切块会跨断句，识别质量下降（实测 c1 把「转写能力」听成「解能力」，
+c3 把「能不能边说话边出文字」拆成两块丢了衔接）。所以实时字幕适合看大意，
+正式转写仍应整段上传。
 
 ## 支持格式：wav / mp3 / flac / ogg / m4a / aac / webm / opus / amr
 
@@ -109,14 +143,25 @@ journalctl -u bench --no-pager -o cat | tail -30
 
 版本坑：`av==19.1.0` 要求 Python ≥3.12，而容器是 3.11，必须降到 **`av==18.1.1`**。
 
-四格式实测（同一段「根号二约等于1.414，因为根号二的平方等于2。」）：
+六种容器实测（**经 LiteLLM 网关** 调用，走用户真实路径；eco 档 0.8 核）：
 
-| 格式 | 转写耗时 | RTF |
-|---|---|---|
-| ok.mp3 | 2.57s | 0.500 |
-| t.m4a | 2.65s | 0.516 |
-| t.webm | 2.64s | 0.513 |
-| t.aac | 2.90s | 0.565 |
+| 文件 | 编码 | 结果 | 耗时 | 音频 | RTF |
+|---|---|---|---|---|---|
+| a_lc.m4a | AAC-LC | OK | 6.03s | 5.16s | 1.17 |
+| a_op.ogg | Opus | OK | 6.22s | 5.14s | 1.21 |
+| a_webm.webm | Opus (MediaRecorder) | OK | 6.18s | 5.14s | 1.20 |
+| a_3g.3gp | AAC 8k（安卓录音） | OK | 7.77s | 5.25s | 1.48 |
+| a_wav.wav | PCM s16le | OK | 6.00s | 5.14s | 1.17 |
+| base.mp3 | MP3 | OK | 5.94s | 5.14s | 1.16 |
+| a_he.m4a | **HE-AAC(SBR)** | **HTTP 400** | — | — | — |
+
+HE-AAC 失败不是代码写错，是**解码器能力边界**：PyAV 8.1.3 自带的 ffmpeg 8.1.3 在
+`avcodec_open2("aac")` 上直接抛 `NotImplementedError(38, 'Function not implemented')`，
+即这个构建的 native AAC 解码器不含 SBR 扩展。宿主机的 ffmpeg 同样报这句话。
+影响面：iPhone 默认录音是 AAC-LC（能解），只有低码率 HE-AAC 录音会踩；
+遇到就把文件转 AAC-LC 或 mp3 再传 —— 错误信息里现在会直接给出这个建议，
+并附带**文件字节数 + 容器头 hex**（如 M4A 是 `0000001c66747970`），
+不用再靠猜是「格式不支持」还是「文件本身坏了」。
 
 ## 性能基线
 

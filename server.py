@@ -87,7 +87,7 @@ def _load() -> None:
           f"{LOAD_SECONDS}s，threads={THREADS}, language={LANGUAGE}", flush=True)
 
 
-app = FastAPI(title="SenseVoice OpenAI-compatible ASR", version="1.1.0")
+app = FastAPI(title="SenseVoice OpenAI-compatible ASR", version="1.2.0")
 
 
 @app.on_event("startup")
@@ -173,18 +173,29 @@ def _decode_to_mono16k(raw: bytes) -> np.ndarray:
 
     快路径 soundfile（libsndfile：wav/mp3/flac/ogg），
     失败再走 PyAV（m4a/aac/webm/opus/amr 等），两条都失败才报 400。
+    报错里带上文件大小、容器头、两条路径各自的原始原因 —— 手机端上传失败时
+    光一句 "Format not recognised" 根本没法判断是格式不支持还是文件本身坏了。
     """
+    sf_err = None
     try:
         data, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
-    except Exception:
+    except Exception as e:
+        sf_err = e
         try:
             return _av_decode(raw)
-        except Exception as e:
+        except Exception as e2:
+            head = raw[:8].hex() or "-"
             raise HTTPException(
                 status_code=400,
                 detail={
                     "error": {
-                        "message": f"音频解码失败（支持 {SUPPORTED_FORMATS}）：{e}",
+                        "message": (
+                            f"音频解码失败（支持 {SUPPORTED_FORMATS}）；"
+                            f"文件 {len(raw)} 字节，容器头 {head}；"
+                            f"libsndfile={str(sf_err)[:70]}；"
+                            f"PyAV={str(e2)[:90]}。"
+                            "若为 HE-AAC(v1/v2) 等少见变体，请先转成 AAC-LC 或 mp3 再传。"
+                        ),
                         "type": "invalid_request_error",
                     }
                 },
