@@ -228,6 +228,58 @@ docker run -d --name realtime-asr --restart unless-stopped --network litellm-net
 HEALTHCHECK CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
 ```
 
+## 说完能回答：ASR → LLM → TTS 闭环
+
+只做转写的 realtime 服务有个致命体验问题：**用户说完话，客户端永远等不到回答** ——
+它只发 `input_audio_transcription.*`，既不调度模型也没有 `response.*` 事件，
+客户端就停在那里转圈。本服务现在把「转写 → 大模型 → 语音」串成一个回合。
+
+```
+客户端 --WS--> LiteLLM :4000/v1/realtime --WS--> 本服务 :8801/v1/realtime
+                                                  ├─ ASR  sherpa-onnx streaming（边说边出字）
+                                                  ├─ LLM  LiteLLM /v1/chat/completions（流式出字）
+                                                  └─ TTS  LiteLLM /v1/audio/speech → PyAV 解码重采样
+```
+
+一个回合的事件顺序：
+
+```
+response.created → response.output_item.added → response.content_part.added
+  →（LLM 逐字）response.audio_transcript.delta / response.text.delta
+  →（逐句合成）response.audio.delta ... response.audio.done
+  → response.done
+```
+
+关键设计（这几条都是踩坑改出来的）：
+
+| 问题 | 现象 | 做法 |
+|---|---|---|
+| 取消回合不发 done | 客户端停在「正在回答」，永远收不到 `response.done` | 不再取消在跑的回合；期间的新触发记为 `pending`，本轮结束后补一轮 |
+| 回答跑成小作文 | 324 字 / 50 秒语音，语音助手没法用 | `LLM_MAX_TOKENS=120` + 提示词限 30 字 + 代码 `MAX_REPLY_CHARS=150` 硬截断 |
+| TTS 串行拖时间 | 字出完了声音才慢慢来 | 逐句合成丢线程池并行，发送端保序等待，合成与出字并行 |
+| 网关时间注入 | 回答变成「当前北京时间：2027-01-01 12:46:15 星期五」×4 | 请求带 `metadata.no_time_inject=true`，`time_injector` 见标记就跳过 |
+| 桥接只出 mp3 | `response.audio.delta` 要 24k PCM16 | 服务端用 PyAV 解码 + `AudioResampler(format=s16, layout=mono, rate=24000)` |
+
+环境变量（全部可调）：
+
+```bash
+LLM_BASE=http://litellm:4000/v1   LLM_MODEL=deepseek-ai/DeepSeek-V3
+LLM_KEY=sk-xxx                    LLM_MAX_TOKENS=120   MAX_REPLY_CHARS=150
+TTS_BASE=http://litellm:4000/v1   TTS_MODEL=tts-1      TTS_VOICE=zh-CN-XiaoxiaoNeural
+REPLY_AUDIO=1                     AUTO_REPLY=1
+```
+
+自测（四件事一起断言：转写有字、回答非空、音频字节、`response.done`）：
+
+```bash
+BRIDGE_API_KEY=xxx python test_realtime_dialog.py ws://127.0.0.1:8801/v1/realtime /st/all.wav pace audio
+BRIDGE_API_KEY=xxx python test_realtime_dialog.py ws://127.0.0.1:8801/v1/realtime /st/all.wav fast text
+```
+
+`待检验`：模型选择很关键 —— `deepseek-ai/DeepSeek-V3` 有正常 content；同为它们库里的
+`light` / `qwen/qwen4-35b-a3b` / `z-ai/glm-5.3-flash` 只回 `reasoning_content`，
+`content` 是 `None`，接在语音链路上就是「转写出来了但没回答」。
+
 ## 支持格式：wav / mp3 / flac / ogg / m4a / aac / webm / opus / amr
 
 手机端录音多是 **m4a(H.264/AAC) 或 webm(Opus)**，而 `libsndfile` 只认前四种。

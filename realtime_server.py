@@ -90,9 +90,16 @@ LLM_KEY = os.environ.get("LLM_KEY", "") or API_KEY
 LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-ai/DeepSeek-V3")
 LLM_SYSTEM = os.environ.get(
     "LLM_SYSTEM",
-    "你是一个语音助手，用口语化中文简短回答，一般一到两句话，不要用 Markdown。",
+    "你是语音助手，正在用语音回答。要求："
+    "① 口语化，一到两句话，总长不超过 30 个字；"
+    "② 不要用 Markdown、不要列点、不要表格；"
+    "③ 不要报日期、时间、延迟数值等元信息，除非用户直接问；"
+    "④ 直接给答案，不要复述用户的话。",
 )
 LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "60"))
+LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "120"))
+# 硬闸门：模型不听话、跑成了一篇小作文时，到字数就掐断，语音助手不能播 50 秒
+MAX_REPLY_CHARS = int(os.environ.get("MAX_REPLY_CHARS", "150"))
 
 TTS_BASE = os.environ.get("TTS_BASE", "http://tts-bridge:3000/v1").rstrip("/")
 TTS_MODEL = os.environ.get("TTS_MODEL", "tts-1")
@@ -291,7 +298,11 @@ def _llm_stream(history, instructions, q, loop):
         "messages": messages,
         "stream": True,
         "temperature": 0.6,
-        "max_tokens": 400,
+        "max_tokens": LLM_MAX_TOKENS,
+        # 关键：让网关的时间注入钩子跳过本次调用。
+        # 不声明的话，注入的「【服务端时间】当前北京时间：…」会被语音模型当成问题
+        # 复述出来，实测回答变成「当前北京时间：2027-01-01 12:46:15 星期五」×4。
+        "metadata": {"no_time_inject": True},
     }
     t0 = time.time()
     try:
@@ -365,34 +376,46 @@ def _pop_sentences(buf):
 
 
 # ---------------------------------------------------------------- 回答回合
-async def _speak(ws, rid, item_id, sentence):
-    """合成一句并发成 response.audio.delta（100ms 一块，客户端可边收边播）。"""
-    t0 = time.time()
-    try:
-        pcm = await asyncio.to_thread(_tts_pcm, sentence)
-    except Exception as e:  # noqa: BLE001
-        await ws.send_json({
-            "type": "error",
-            "error": {"message": f"TTS 失败：{type(e).__name__}: {str(e)[:150]}", "param": "response.audio"},
-        })
-        return 0
-    _stats["tts_ms"].append(int((time.time() - t0) * 1000))
-    _stats["tts_bytes"] += len(pcm)
-    step = OUT_SR * 2 // 10        # 100ms
-    for i in range(0, len(pcm), step):
-        await ws.send_json({
-            "type": "response.audio.delta",
-            "response_id": rid,
-            "item_id": item_id,
-            "output_index": 0,
-            "content_index": 0,
-            "delta": base64.b64encode(pcm[i:i + step]).decode(),
-        })
-    return len(pcm)
+async def _audio_sender(ws, rid, item_id, task_q):
+    """按顺序消费合成任务，边合成边推音频（合成与 LLM 出字并行）
+
+    为什么不「await 合成完再继续收字」：TTS 每句要 2–3 秒，串行会把整个回合
+    拖成「字出完了、声音才慢慢出来」。这里把合成丢给线程池立刻开始，发送端按
+    顺序等结果，谁先好谁先发，但严格保序（第 2 句不会跑到第 1 句前面）。
+    """
+    total = 0
+    while True:
+        task = await task_q.get()
+        if task is None:
+            break
+        t0 = time.time()
+        try:
+            pcm = await task
+        except Exception as e:  # noqa: BLE001
+            await ws.send_json({
+                "type": "error",
+                "error": {"message": f"TTS 失败：{type(e).__name__}: {str(e)[:150]}",
+                          "param": "response.audio"},
+            })
+            continue
+        _stats["tts_ms"].append(int((time.time() - t0) * 1000))
+        _stats["tts_bytes"] += len(pcm)
+        total += len(pcm)
+        step = OUT_SR * 2 // 10        # 100ms 一块
+        for i in range(0, len(pcm), step):
+            await ws.send_json({
+                "type": "response.audio.delta",
+                "response_id": rid,
+                "item_id": item_id,
+                "output_index": 0,
+                "content_index": 0,
+                "delta": base64.b64encode(pcm[i:i + step]).decode(),
+            })
+    return total
 
 
 async def _respond(ws, state, trigger="auto"):
-    """一个完整回答回合：LLM 流式出字 → 逐句 TTS → response.done"""
+    """一个完整回答回合：LLM 流式出字 → 逐句 TTS（并行合成/保序发送）→ response.done"""
     history = state["history"]
     if not any(m["role"] == "user" for m in history):
         return
@@ -427,46 +450,64 @@ async def _respond(ws, state, trigger="auto"):
         asyncio.to_thread(_llm_stream, list(history), instructions, q, loop)
     )
 
+    task_q = asyncio.Queue()
+    sender = asyncio.create_task(_audio_sender(ws, rid, item_id, task_q)) if want_audio else None
+
     text = ""
     buf = ""
-    audio_bytes = 0
     first_txt = None
+    truncated = False
+    llm_error = None
     try:
         while True:
             kind, payload = await q.get()
             if kind == "delta":
                 if first_txt is None:
                     first_txt = int((time.time() - t_start) * 1000)
-                text += payload
-                buf += payload
-                # 同一份文本发两个事件名：audio_transcript 给语音客户端，text 给纯文本客户端
-                await ws.send_json({
-                    "type": "response.audio_transcript.delta",
-                    "response_id": rid, "item_id": item_id,
-                    "output_index": 0, "content_index": 0, "delta": payload,
-                })
-                await ws.send_json({
-                    "type": "response.text.delta",
-                    "response_id": rid, "item_id": item_id,
-                    "output_index": 0, "content_index": 0, "delta": payload,
-                })
-                sentences, buf = _pop_sentences(buf)
-                for s in sentences:
-                    if want_audio and s:
-                        audio_bytes += await _speak(ws, rid, item_id, s)
+                piece = payload
+                if len(text) + len(piece) > MAX_REPLY_CHARS:
+                    piece = piece[: max(0, MAX_REPLY_CHARS - len(text))]
+                    truncated = True
+                if piece:
+                    text += piece
+                    buf += piece
+                    # 同一份文本发两个事件名：audio_transcript 给语音客户端，text 给纯文本
+                    await ws.send_json({
+                        "type": "response.audio_transcript.delta",
+                        "response_id": rid, "item_id": item_id,
+                        "output_index": 0, "content_index": 0, "delta": piece,
+                    })
+                    await ws.send_json({
+                        "type": "response.text.delta",
+                        "response_id": rid, "item_id": item_id,
+                        "output_index": 0, "content_index": 0, "delta": piece,
+                    })
+                    sentences, buf = _pop_sentences(buf)
+                    for s in sentences:
+                        if sender and s:
+                            task_q.put_nowait(asyncio.create_task(asyncio.to_thread(_tts_pcm, s)))
+                if truncated:
+                    break
             elif kind == "error":
-                await ws.send_json({
-                    "type": "error",
-                    "error": {"message": f"模型调用失败：{payload}", "param": "response"},
-                })
+                llm_error = payload
                 break
             else:  # end
-                if want_audio and buf.strip():
-                    audio_bytes += await _speak(ws, rid, item_id, buf.strip())
+                if sender and buf.strip():
+                    task_q.put_nowait(asyncio.create_task(asyncio.to_thread(_tts_pcm, buf.strip())))
                 break
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+        if sender:
+            task_q.put_nowait(None)
+
+    audio_bytes = await sender if sender else 0
+
+    if llm_error:
+        await ws.send_json({
+            "type": "error",
+            "error": {"message": f"模型调用失败：{llm_error}", "param": "response"},
+        })
 
     text = text.strip()
     if text:
@@ -481,7 +522,8 @@ async def _respond(ws, state, trigger="auto"):
         "type": "response.done",
         "response": {
             "id": rid,
-            "status": "completed",
+            "status": "completed" if text else "failed",
+            "status_details": None if text else {"type": "error", "error": {"message": "没有生成任何文本"}},
             "output": [{
                 "id": item_id, "type": "message", "role": "assistant", "status": "completed",
                 "content": [{"type": "audio", "transcript": text}],
@@ -494,20 +536,43 @@ async def _respond(ws, state, trigger="auto"):
                 "reply_chars": len(text),
                 "first_text_ms": first_txt,
                 "audio_bytes": audio_bytes,
+                "truncated": truncated,
                 "trigger": trigger,
             },
         },
     })
 
 
+async def _run_reply(ws, state, trigger):
+    try:
+        await _respond(ws, state, trigger)
+    except Exception as e:  # noqa: BLE001
+        try:
+            await ws.send_json({"type": "error", "error": {"message": f"回答失败：{str(e)[:200]}"}})
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        state["running"] = False
+        pend = state.get("pending")
+        state["pending"] = None
+        if pend:
+            _schedule_reply(ws, state, pend)
+
+
 def _schedule_reply(ws, state, trigger):
-    """同一时刻只允许一个回答回合；新回合开始前把旧的取消。"""
-    if not AUTO_REPLY and trigger == "auto":
+    """回答调度：同一时刻只跑一个回合；期间来的新触发不打断，标记 pending 在本轮
+    结束后补一轮。
+
+    为什么不再用「取消旧回合」：取消的回合已经发过 response.created，却没有
+    response.done，客户端会永远停在「等回答」状态 —— 这正是“发出去没人回答”的根因。
+    """
+    if not AUTO_REPLY and trigger in ("auto", "endpoint", "commit"):
         return
-    old = state.get("reply_task")
-    if old and not old.done():
-        old.cancel()
-    state["reply_task"] = asyncio.create_task(_respond(ws, state, trigger))
+    if state.get("running"):
+        state["pending"] = trigger
+        return
+    state["running"] = True
+    state["reply_task"] = asyncio.create_task(_run_reply(ws, state, trigger))
 
 
 # ---------------------------------------------------------------- WebSocket
@@ -552,6 +617,8 @@ async def realtime(
         "instructions": None,
         "modalities_audio": True,
         "reply_task": None,
+        "running": False,      # 是否有一个回答回合正在跑
+        "pending": None,       # 回合期间攒下的触发，本轮结束后补答
     }
 
     await ws.send_json({
