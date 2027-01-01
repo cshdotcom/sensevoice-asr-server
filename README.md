@@ -259,21 +259,47 @@ response.created → response.output_item.added → response.content_part.added
 | TTS 串行拖时间 | 字出完了声音才慢慢来 | 逐句合成丢线程池并行，发送端保序等待，合成与出字并行 |
 | 网关时间注入 | 回答变成「当前北京时间：2027-01-01 12:46:15 星期五」×4 | 请求带 `metadata.no_time_inject=true`，`time_injector` 见标记就跳过 |
 | 桥接只出 mp3 | `response.audio.delta` 要 24k PCM16 | 服务端用 PyAV 解码 + `AudioResampler(format=s16, layout=mono, rate=24000)` |
+| 回答模型被写死 | 想换模型只能改容器环境变量重启 | 会话级模型：`?llm_model=` / `session.update{model}` 随时切；`LLM_MODEL=auto` 按偏好顺序取网关当前真实可用的 |
+| 模型编造日期 | 回答里冒出「当前时间：2022年11月15日」 | 提示词禁时间 + `_scrub_time()` 用户没问就整段删掉，再送给 TTS |
+| 一句话被答三遍 | 边说边识别，每段 `completed` 都触发一次回答 | `AUTO_REPLY_DELAY=0.8`：静音 0.8s 才认作说完，期间新语音重新计时 |
 
 环境变量（全部可调）：
 
 ```bash
-LLM_BASE=http://litellm:4000/v1   LLM_MODEL=deepseek-ai/DeepSeek-V3
-LLM_KEY=sk-xxx                    LLM_MAX_TOKENS=120   MAX_REPLY_CHARS=150
-TTS_BASE=http://litellm:4000/v1   TTS_MODEL=tts-1      TTS_VOICE=zh-CN-XiaoxiaoNeural
-REPLY_AUDIO=1                     AUTO_REPLY=1
+LLM_BASE=http://litellm:4000/v1   LLM_MODEL=auto        # auto=按 LLM_PREFER 挑可用的
+LLM_KEY=sk-xxx                    LLM_MAX_TOKENS=40     MAX_REPLY_CHARS=40
+LLM_FALLBACK_MODEL=zai-org/GLM-5.3                     LLM_TIMEOUT=20
+TTS_BASE=http://litellm:4000/v1   TTS_MODEL=tts-1       TTS_VOICE=zh-CN-XiaoxiaoNeural
+REPLY_AUDIO=1                     AUTO_REPLY=1          AUTO_REPLY_DELAY=0.8
 ```
+
+### 回答模型不写死：三种指定方式
+
+```bash
+# 1) 连接参数（最省事，逐会话生效）
+ws://127.0.0.1:8801/v1/realtime?llm_model=zai-org/GLM-5.3&llm_fallback=deepseek-ai/DeepSeek-V3
+# 2) 会话内切换（OpenAI Realtime 协议原样支持，随时换）
+{"type":"session.update","session":{"model":"deepseek-ai/DeepSeek-V4.1-Flash"}}
+# 3) 交给服务自己挑：LLM_MODEL=auto，按 LLM_PREFER 顺序 ∩ 网关当前可用模型，失败自动降级
+curl http://127.0.0.1:8801/v1/models        # 先看网关有哪些模型可选
+```
+
+`session.created` / `session.updated` 的 `session.llm_model` 会回显当前生效的模型，
+`response.done.usage.model` 记录这一回合实际用上的模型（含 `fallback_text` 兜底标记）。
+
+### 经网关连接必须用 Bearer 头
+
+LiteLLM 的 `/v1/realtime` **不认 URL 里的 `api_key`**，带 `?api_key=` 直接 403；
+用 `Authorization: Bearer sk-...`（浏览器还可带 `OpenAI-Beta: realtime=v1`）即可。直连 8801 时
+两种都行，所以浏览器客户端可以继续走 query 参数。
 
 自测（四件事一起断言：转写有字、回答非空、音频字节、`response.done`）：
 
 ```bash
 BRIDGE_API_KEY=xxx python test_realtime_dialog.py ws://127.0.0.1:8801/v1/realtime /st/all.wav pace audio
 BRIDGE_API_KEY=xxx python test_realtime_dialog.py ws://127.0.0.1:8801/v1/realtime /st/all.wav fast text
+# 走网关：模型名放 query，鉴权用 Bearer
+AUTH_BEARER=sk-xxx python test_realtime_dialog.py 'ws://litellm:4000/v1/realtime?model=realtime-asr' /st/all.wav fast audio
 ```
 
 `待检验`：模型选择很关键 —— `deepseek-ai/DeepSeek-V3` 有正常 content；同为它们库里的

@@ -57,12 +57,20 @@ async def main():
         finally:
             done.set()
 
-    async with websockets.connect(url, max_size=None, ping_interval=20) as ws:
+    # 网关（LiteLLM）只认 Authorization: Bearer，query 里的 api_key 会被 403
+    bearer = os.environ.get("AUTH_BEARER", "")
+    hdrs = {"OpenAI-Beta": "realtime=v1"}
+    if bearer:
+        hdrs["Authorization"] = "Bearer " + bearer
+    async with websockets.connect(url, max_size=None, ping_interval=20,
+                                  additional_headers=hdrs) as ws:
         rt = asyncio.create_task(recv_loop(ws))
         await ws.send(json.dumps({
             "type": "session.update",
             "session": {"modalities": [modality] if modality == "text" else ["text", "audio"],
-                        "instructions": "用一句话回答。"},
+                        "instructions": "用一句话回答。",
+                        # 想让这个回合换模型：LLM_OVERRIDE=模型名（经网关也能生效，走消息体不被网关吞掉）
+                        **({"model": os.environ["LLM_OVERRIDE"]} if os.environ.get("LLM_OVERRIDE") else {})},
         }))
         t0 = time.time()
         sent = 0
