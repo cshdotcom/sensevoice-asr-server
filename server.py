@@ -140,15 +140,55 @@ def healthz():
     }
 
 
+SUPPORTED_FORMATS = "wav/mp3/flac/ogg/m4a/aac/webm/opus/amr"
+
+
+def _av_decode(raw: bytes) -> np.ndarray:
+    """PyAV（内置 FFmpeg）兜底：给 libsndfile 不认识的容器用。
+
+    手机录音、微信语音、浏览器 MediaRecorder 常见 m4a/aac/webm/opus，
+    libsndfile 一律 "Format not recognised"，所以必须有这条路径。
+    直接在解码时重采样成 16k 单声道 flt，省掉二次处理。
+    """
+    import av
+
+    with av.open(io.BytesIO(raw)) as container:
+        stream = next((s for s in container.streams if s.type == "audio"), None)
+        if stream is None:
+            raise ValueError("容器里没有音频流")
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=SAMPLE_RATE)
+        chunks = []
+        for frame in container.decode(stream):
+            for out in resampler.resample(frame):
+                chunks.append(out.to_ndarray().reshape(-1))
+        for out in resampler.resample(None):   # flush 重采样器内部缓冲
+            chunks.append(out.to_ndarray().reshape(-1))
+    if not chunks:
+        raise ValueError("解出 0 个音频帧")
+    return np.concatenate(chunks).astype(np.float32)
+
+
 def _decode_to_mono16k(raw: bytes) -> np.ndarray:
-    """任意格式 → 16k 单声道 float32。soundfile 自带 libsndfile，支持 wav/mp3/flac/ogg。"""
+    """任意格式 → 16k 单声道 float32。
+
+    快路径 soundfile（libsndfile：wav/mp3/flac/ogg），
+    失败再走 PyAV（m4a/aac/webm/opus/amr 等），两条都失败才报 400。
+    """
     try:
         data, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
-    except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": {"message": f"音频解码失败：{e}", "type": "invalid_request_error"}},
-        )
+    except Exception:
+        try:
+            return _av_decode(raw)
+        except Exception as e:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "message": f"音频解码失败（支持 {SUPPORTED_FORMATS}）：{e}",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
     x = data[:, 0]
     if sr != SAMPLE_RATE:
         # 线性插值重采样：对 16k 语音识别足够，且不引入额外依赖

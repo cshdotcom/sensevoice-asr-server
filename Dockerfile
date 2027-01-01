@@ -18,6 +18,7 @@ RUN apt-get update \
 RUN pip install --no-cache-dir \
       sherpa-onnx==2.0.4 \
       soundfile==0.14.0 \
+      av==18.1.1 \
       fastapi==0.115.6 \
       "uvicorn[standard]==0.34.0" \
       python-multipart==0.0.20 \

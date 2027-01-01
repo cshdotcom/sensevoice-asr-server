@@ -1,38 +1,51 @@
-# SenseVoice-Small as an OpenAI-compatible ASR service
+# SenseVoice-Small 自托管 ASR —— 接进现有 LiteLLM 网关
+# ============================================================================
+# 关键设计：**不对公网暴露端口**。SenseVoice 只挂在 litellm-net 内网，
+# 由 LiteLLM 用容器名 http://sensevoice:8000 访问；对外只暴露 LiteLLM 的 4000，
+# 鉴权统一在 LiteLLM 的 virtual key 上做，SenseVoice 自己再保一层 Key 兜底。
 #
-# Security posture: no published port. This container only exists on a private
-# docker network and is reached by container name from LiteLLM. The single
-# loopback mapping below is for local curl debugging only.
+# 服务器上的实际路径：/mnt/4sd/sensevoice
+#   models/   放 model.int8.onnx + tokens.txt（download_model.sh 下）
+#   .env      放 SENSEVOICE_API_KEY
 #
-#   docker network create litellm-net     # or reuse the one LiteLLM uses
-#   echo "SENSEVOICE_API_KEY=sk-change-me" > .env
-#   docker compose up -d --build
+# 启动：docker compose up -d --build
 services:
   sensevoice:
     build: .
     image: sensevoice-asr:1.0.0
     container_name: sensevoice
     restart: unless-stopped
-    # Loopback only. Comment this block out entirely if you don't need host access.
+    # 只绑宿主机回环，供本机 curl 调试；公网不可达。
+    # 想彻底不占端口就整段注释掉——LiteLLM 走内网 sensevoice:8000，不依赖这个映射。
     ports:
       - "127.0.0.1:8301:8000"
     expose:
-      - "8000"
+      - "8000"                       # 仅对内网其他容器可见
+    # ---- 资源闸门（4 核 Celeron N3450，机器还要跑面板/MySQL/网关，不能让它吃满）----
+    # cpus: 硬上限，最多少 0.8 核（4 核机器留 3.2 核给面板/Nginx/MySQL）；cpu_shares: 相对权重，默认 1024，压到 64 后
+    # 与其它容器争抢时永远排后面，网站响应优先。
+    cpus: 0.8
+    cpu_shares: 64
+    # 内存 + swap 双限：峰值实测约 990MB、其中 886MB 被换页，把整机拖到 load 20。
+    # 这里禁止用 swap，宁可容器 OOM 自动重启，也不让整台机器跟着抖。
+    mem_limit: 768m
+    memswap_limit: 768m
+    pids_limit: 256
     environment:
       SENSEVOICE_MODEL_DIR: /models
-      SENSEVOICE_THREADS: "2"
+      # 1 线程：ONNX 每线程一份 arena，2 线程时 RSS 会明显更高
+      SENSEVOICE_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MALLOC_ARENA_MAX: "2"
       SENSEVOICE_LANGUAGE: "auto"    # zh / en / ja / ko / yue / auto
-      SENSEVOICE_API_KEY: "${SENSEVOICE_API_KEY:?set SENSEVOICE_API_KEY in .env}"
-      # never set ALLOW_NO_AUTH=1 in production
+      # 内层鉴权：即使有人绕到容器网络，没有这个 Key 也调不动
+      SENSEVOICE_API_KEY: "${SENSEVOICE_API_KEY:?请在 .env 里设置 SENSEVOICE_API_KEY}"
+      # 绝不要设 ALLOW_NO_AUTH=1
     volumes:
       - ./models:/models:ro
     networks:
       - litellm-net
-    deploy:
-      resources:
-        limits:
-          memory: 1g
 
 networks:
   litellm-net:
-    external: true
+    external: true          # 复用 LiteLLM 已有的网络，别新建第二个
